@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { writeFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
+import sharp from 'sharp'; // ⬅️ for image optimization
 
 // Prompts moved from Azure Functions
 const fishNameSystemPrompt = `
@@ -59,42 +60,201 @@ const imageEnrichementSystemPrompt = `
     Identify the species as accurately as possible, assess image quality and visible features for accuracy rating, cross-reference reliable sources for data consistency, prioritize accuracy over speed, use scientific data from reputable marine biology sources, and consider regional variations in size, color, and habitat.
 `;
 
+/* ------------------------------ Helpers ------------------------------ */
+
+// Simple retry with exponential backoff
+async function withRetry<T>(
+    fn: () => Promise<T>,
+    opts: { retries?: number; baseMs?: number; factor?: number; label?: string; retryOn?: (err: any) => boolean } = {}
+): Promise<T> {
+  const { retries = 2, baseMs = 400, factor = 2, label = 'op', retryOn } = opts;
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      const shouldRetry =
+          attempt < retries &&
+          (retryOn ? retryOn(err) : defaultRetryOn(err));
+      if (!shouldRetry) throw err;
+      const delay = Math.round(baseMs * Math.pow(factor, attempt));
+      console.warn(`[retry] ${label} failed (attempt ${attempt + 1}/${retries + 1}): ${err?.message || err}. Retrying in ${delay}ms`);
+      await new Promise((r) => setTimeout(r, delay));
+      attempt++;
+    }
+  }
+}
+
+function defaultRetryOn(err: any): boolean {
+  // Retry on network-ish errors or 429/5xx
+  const status = err?.status ?? err?.response?.status;
+  if (status === 429) return true;
+  if (status && status >= 500) return true;
+  // Some libraries throw generic Errors without status for network timeouts
+  const msg = (err?.message || '').toLowerCase();
+  return /timeout|econnreset|network|fetch failed|temporarily unavailable/.test(msg);
+}
+
+/* ------------------------------ 10) Image optimization ------------------------------ */
+
 async function saveImageLocally(imageBuffer: ArrayBuffer, deviceId: string): Promise<string> {
   const storagePath = Bun.env.STORAGE_PATH || './uploads';
   const uploadDir = `${storagePath}/fish-images/${deviceId}`;
-  
+
   if (!existsSync(uploadDir)) {
     await mkdir(uploadDir, { recursive: true });
   }
-  
-  // TODO: Optimize images before saving to reduce storage space.
-  // Consider resizing large images and compressing them while maintaining quality.
-  // You may want to use the 'sharp' library that's already in dependencies.
-  // YOU NEED TO IMPLEMENT THIS HERE
-  // Currently saves image as-is without optimization
-  
+
+  // Optimize: auto-rotate, resize if very large, compress JPEG
+  const optimized = await sharp(Buffer.from(imageBuffer))
+      .rotate() // respect EXIF orientation
+      .resize({
+        // keep aspect ratio; limit max dimension (configurable)
+        width: Number(Bun.env.IMG_MAX_WIDTH || 1600),
+        height: Number(Bun.env.IMG_MAX_HEIGHT || 1600),
+        fit: 'inside',
+        withoutEnlargement: true
+      })
+      .jpeg({
+        quality: Number(Bun.env.IMG_JPEG_QUALITY || 80),
+        mozjpeg: true,
+        progressive: true
+      })
+      .toBuffer();
+
   const fileName = `${Date.now()}_${crypto.randomUUID()}.jpg`;
   const filePath = `${uploadDir}/${fileName}`;
-  await writeFile(filePath, Buffer.from(imageBuffer));
-  
+  await writeFile(filePath, optimized);
+
   // Return path relative to storage root for API serving
   return `${deviceId}/${fileName}`;
 }
 
+/* ------------------------------ 11) JSON cleaning ------------------------------ */
+
 function cleanJsonResponse(response: string): string {
-  // TODO: Clean AI responses that may be wrapped in markdown code blocks.
-  // The AI sometimes returns JSON wrapped in ```json blocks that need to be removed before parsing.
-  // YOU NEED TO IMPLEMENT THIS HERE
-  // Currently returns response as-is - may fail if wrapped in markdown
-  return response.trim();
+  if (!response) return response;
+
+  let s = response.trim();
+
+  // Remove leading/trailing code fences ``` or ```json
+  // Handles: ```json ... ```  |  ``` ... ```
+  if (s.startsWith('```')) {
+    // strip opening fence line
+    s = s.replace(/^```(?:json|JSON)?\s*/i, '');
+    // strip trailing fence
+    s = s.replace(/```$/i, '').trim();
+  }
+
+  // Some models prepend "json\n" without backticks
+  s = s.replace(/^\s*json\s*\n/i, '');
+
+  // If content includes fenced block inside, extract the first JSON-looking block
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenced && fenced[1]) {
+    s = fenced[1].trim();
+  }
+
+  // Heuristic: if there's stray backticks left, remove them
+  s = s.replace(/^`+|`+$/g, '').trim();
+
+  // Final sanity: attempt to capture first {...} blob if extra text leaked in
+  const firstObj = s.indexOf('{');
+  const lastObj = s.lastIndexOf('}');
+  if (firstObj !== -1 && lastObj !== -1 && lastObj > firstObj) {
+    s = s.slice(firstObj, lastObj + 1).trim();
+  }
+
+  return s;
+}
+
+/* ------------------------------ 12) AI response → normalized fishData ------------------------------ */
+
+function normalizeFishPayload(enrichmentData: any) {
+  // Accept either { fishData, colors, predators, funFacts } or a flat structure
+  const root = enrichmentData?.fishData ? enrichmentData : { fishData: enrichmentData };
+
+  const fd = root.fishData ?? {};
+  if (typeof fd !== 'object' || Array.isArray(fd)) {
+    throw new Error('AI response "fishData" is not a valid object');
+  }
+
+  // Normalize arrays from either root or nested fishData
+  const rawColors = root.colors ?? fd.colors ?? [];
+  const rawPredators = root.predators ?? fd.predators ?? [];
+  const rawFunFacts = root.funFacts ?? fd.funFacts ?? [];
+
+  // Convert to simple arrays of strings, which your backend happily accepts
+  const toStr = (v: any) => {
+    if (typeof v === 'string') return v;
+    if (v && typeof v === 'object') {
+      return (
+          v.colorName ||
+          v.predatorName ||
+          v.funFactDescription ||
+          v.name ||
+          v.text ||
+          JSON.stringify(v)
+      );
+    }
+    return String(v);
+  };
+
+  const colors: string[] = Array.isArray(rawColors) ? rawColors.map(toStr).filter(Boolean) : [];
+  const predators: string[] = Array.isArray(rawPredators) ? rawPredators.map(toStr).filter(Boolean) : [];
+  const funFacts: string[] = Array.isArray(rawFunFacts) ? rawFunFacts.map(toStr).filter(Boolean) : [];
+
+  // Merge arrays back into fishData so the backend can create related docs
+  const fishData = {
+    ...fd,
+    colors,
+    predators,
+    funFacts
+  };
+
+  // Basic field sanity (non-throwing; your service does deeper validation)
+  if (!fishData.name || typeof fishData.name !== 'string') {
+    // fallback to a possible top-level name
+    fishData.name = enrichmentData?.name || fishData.name;
+  }
+
+  return fishData;
+}
+
+/* ------------------------------ 13) Improved error handling & retries ------------------------------ */
+
+function isRetryableStatus(status: number) {
+  return status === 429 || status >= 500;
+}
+
+async function safeFetch(url: string, init: RequestInit, label: string) {
+  return withRetry(
+      async () => {
+        const res = await fetch(url, init);
+        if (!res.ok && !isRetryableStatus(res.status)) {
+          // Non-retryable error -> throw with body for debugging
+          const body = await res.text().catch(() => '');
+          const e = new Error(`${label} failed: ${res.status} ${res.statusText} ${body ? `- ${body}` : ''}`);
+          (e as any).status = res.status;
+          throw e;
+        }
+        if (!res.ok) {
+          const e = new Error(`${label} failed: ${res.status} ${res.statusText}`);
+          (e as any).status = res.status;
+          throw e;
+        }
+        return res;
+      },
+      { retries: 2, baseMs: 500, label }
+  );
 }
 
 export async function processFishImageSimple(
-  imageBuffer: ArrayBuffer,
-  deviceId: string
+    imageBuffer: ArrayBuffer,
+    deviceId: string
 ): Promise<void> {
   const apiBaseUrl = Bun.env.API_BASE_URL || 'http://localhost:3000/api';
-  
+
   const openai = new OpenAI({
     apiKey: Bun.env.OPENAI_API_KEY,
   });
@@ -109,28 +269,29 @@ export async function processFishImageSimple(
   const imageDataUrl = `data:image/jpeg;base64,${base64Image}`;
 
   try {
-    // Step 1: Get fish name
+    // Step 1: Get fish name (with retry)
     console.log('Step 1: Getting fish name from image...');
-    const nameResponse = await openai.chat.completions.create({
-      model: "gpt-4o",
-      messages: [
-        {
-          role: "system",
-          content: fishNameSystemPrompt
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Identify the fish species in this image." },
-            { type: "image_url", image_url: { url: imageDataUrl } }
-          ]
-        }
-      ],
-      max_tokens: 100,
-      temperature: 0.1
-    });
+    const nameResponse = await withRetry(
+        () =>
+            openai.chat.completions.create({
+              model: "gpt-4o",
+              messages: [
+                { role: "system", content: fishNameSystemPrompt },
+                {
+                  role: "user",
+                  content: [
+                    { type: "text", text: "Identify the fish species in this image." },
+                    { type: "image_url", image_url: { url: imageDataUrl } }
+                  ]
+                }
+              ],
+              max_tokens: 100,
+              temperature: 0.1
+            }),
+        { retries: 2, baseMs: 600, label: 'openai:name' }
+    );
 
-    const nameContent = nameResponse.choices[0].message.content;
+    const nameContent = nameResponse.choices[0]?.message?.content;
     if (!nameContent) {
       throw new Error('No response from OpenAI for fish name');
     }
@@ -145,72 +306,71 @@ export async function processFishImageSimple(
 
     console.log(`Identified fish name: ${fishName}`);
 
-    // Step 2: Check if fish exists
+    // Step 2: Check if fish exists (with retry)
     console.log('Step 2: Checking if fish already exists...');
-    const checkResponse = await fetch(`${apiBaseUrl}/fish/name/${encodeURIComponent(fishName)}`, {
-      method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-      }
-    });
-
-    if (!checkResponse.ok) {
-      throw new Error(`HTTP error checking fish name! status: ${checkResponse.status}`);
-    }
+    const checkResponse = await safeFetch(
+        `${apiBaseUrl}/fish/name/${encodeURIComponent(fishName)}`,
+        { method: "GET", headers: { "Content-Type": "application/json" } },
+        'check fish name'
+    );
 
     const checkResult = await checkResponse.json();
     console.log('Fish check result:', checkResult);
 
-    // Save image locally
+    // Save image locally (already optimized)
     const imageUrl = await saveImageLocally(imageBuffer, deviceId);
 
-    if (checkResult.success && checkResult.data.known) {
-      // Existing fish - just add to device
+    if (checkResult.success && checkResult.data?.known) {
+      // Existing fish - just add to device (rate limit handled server-side)
       console.log(`Fish "${fishName}" is already known, adding to device`);
-      
-      const addExistingResponse = await fetch(`${apiBaseUrl}/fish/add-existing/${deviceId}/${fishName}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageUrl })
-      });
 
-      if (!addExistingResponse.ok) {
-        const errorText = await addExistingResponse.text();
-        console.error('Warning: Add existing fish request failed:', addExistingResponse.status, errorText);
-      } else {
-        const addResult = await addExistingResponse.json();
+      try {
+        const addExistingResponse = await safeFetch(
+            `${apiBaseUrl}/fish/add-existing/${deviceId}/${encodeURIComponent(fishName)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ imageUrl })
+            },
+            'add existing fish to device'
+        );
+
+        const addResult = await addExistingResponse.json().catch(() => ({}));
         const skipped = addResult?.data?.skipped === true;
         if (skipped) {
-          console.log('Existing fish sighting skipped to avoid spamming (seen within 10 seconds).');
+          console.log('Existing fish sighting skipped to avoid spamming (server-side rate limit).');
         } else {
           console.log('Successfully added existing fish to device');
         }
+      } catch (e) {
+        console.error('Warning: Add existing fish request failed:', e);
       }
       return;
     }
 
-    // Step 3: New fish - get full details
+    // Step 3: New fish - get full details (with retry)
     console.log('Step 3: Fish is not known, proceeding with full enrichment...');
-    const enrichmentResponse = await openai.chat.completions.create({
-      model: "gpt-4o",
-      messages: [
-        {
-          role: "system",
-          content: imageEnrichementSystemPrompt
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "Please analyze this fish image and provide the structured data as requested." },
-            { type: "image_url", image_url: { url: imageDataUrl } }
-          ]
-        }
-      ],
-      max_tokens: 4096,
-      temperature: 0.3
-    });
+    const enrichmentResponse = await withRetry(
+        () =>
+            openai.chat.completions.create({
+              model: "gpt-4o",
+              messages: [
+                { role: "system", content: imageEnrichementSystemPrompt },
+                {
+                  role: "user",
+                  content: [
+                    { type: "text", text: "Please analyze this fish image and provide the structured data as requested." },
+                    { type: "image_url", image_url: { url: imageDataUrl } }
+                  ]
+                }
+              ],
+              max_tokens: 4096,
+              temperature: 0.3
+            }),
+        { retries: 2, baseMs: 700, label: 'openai:enrichment' }
+    );
 
-    const enrichmentContent = enrichmentResponse.choices[0].message.content;
+    const enrichmentContent = enrichmentResponse.choices[0]?.message?.content;
     if (!enrichmentContent) {
       throw new Error('No response from OpenAI for fish enrichment');
     }
@@ -218,37 +378,30 @@ export async function processFishImageSimple(
     const cleanedEnrichmentResponse = cleanJsonResponse(enrichmentContent);
     console.log('Cleaned enrichment response:', cleanedEnrichmentResponse);
     const enrichmentData = JSON.parse(cleanedEnrichmentResponse);
-    
-    // TODO: Extract fish data from the AI response structure.
-    // The AI may return data in different formats - ensure you handle the response structure correctly.
-    // The response might have fishData nested, or it might be flat. Handle both cases.
-    // YOU NEED TO IMPLEMENT THIS HERE
-    
-    // PLACEHOLDER: Assume flat structure - may fail if nested
-    const fishData = enrichmentData.fishData || enrichmentData;
+
+    // 12) Normalize/merge structures
+    const fishData = normalizeFishPayload(enrichmentData);
     if (!fishData || typeof fishData !== 'object') {
-      throw new Error('YOU NEED TO IMPLEMENT PROPER DATA EXTRACTION FROM AI RESPONSE');
+      throw new Error('Normalized fish data is invalid');
     }
 
     // Step 4: Register fish and add to device
     console.log("Sending new fish data to API for registration");
-    const registerResponse = await fetch(`${apiBaseUrl}/fish/process-fish-registration`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fishData })
-    });
-
-    if (!registerResponse.ok) {
-      const errorText = await registerResponse.text();
-      throw new Error(`HTTP error registering fish! status: ${registerResponse.status}, body: ${errorText}`);
-    }
+    const registerResponse = await safeFetch(
+        `${apiBaseUrl}/fish/process-fish-registration`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fishData })
+        },
+        'register fish'
+    );
 
     const fishResponse = await registerResponse.json();
-    
+
     if (fishResponse.success && fishResponse.data) {
       // Step 5: Add to device
       const currentTime = new Date().toISOString();
-      
       const devicePayload = {
         fishName: fishResponse.data.name,
         fish: fishResponse.data,
@@ -258,28 +411,28 @@ export async function processFishImageSimple(
       };
 
       console.log("Sending new fish data to device endpoint");
-      const deviceResponse = await fetch(`${apiBaseUrl}/device/${deviceId}/add`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(devicePayload)
-      });
-
-      if (!deviceResponse.ok) {
-        const errorText = await deviceResponse.text();
-        console.error('Warning: Device endpoint request failed:', deviceResponse.status, errorText);
-      } else {
+      try {
+        await safeFetch(
+            `${apiBaseUrl}/device/${deviceId}/add`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(devicePayload)
+            },
+            'add new fish to device'
+        );
         console.log('Successfully added new fish to device');
+      } catch (e) {
+        console.error('Warning: Device endpoint request failed:', e);
       }
+    } else {
+      throw new Error('Registration API did not return a fish record');
     }
-  } catch (error) {
-    // TODO: Implement proper error handling for the image processing pipeline.
-    // Consider what should happen if OpenAI API calls fail, if image saving fails, or if API calls to register fish fail.
-    // Should you retry? Should you log specific errors? Should you notify the user?
-    // YOU NEED TO IMPLEMENT THIS HERE
-    
-    console.error('Error in fish enrichment process - YOU NEED TO IMPLEMENT PROPER ERROR HANDLING:', error);
-    // PLACEHOLDER: Just throw error - proper error handling needed
-    throw new Error(`Image processing failed - YOU NEED TO IMPLEMENT PROPER ERROR HANDLING: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  } catch (error: any) {
+    // 13) Centralized error handling with context
+    const msg = error?.message || String(error);
+    console.error('[fish-image-pipeline] Failed:', msg, { stack: error?.stack });
+    // Re-throw to surface to caller (e.g., HTTP layer) with a clean message
+    throw new Error(`Image processing failed: ${msg}`);
   }
 }
-

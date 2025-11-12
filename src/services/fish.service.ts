@@ -1,21 +1,80 @@
 import { Fish, FishColor, FishImage, Predator, FunFact, Device } from "../db/models";
 import { ApiResponse, createSuccessResponse, createErrorResponse } from "../lib/mongooseResponseFormatter";
+import mongoose from "mongoose";
+
+// Small helpers
+const isString = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString);
+const isObjArray = (v: unknown): v is Record<string, any>[] => Array.isArray(v) && v.every((x) => x && typeof x === "object");
+
+function getImagesBase(): string {
+  const explicit = process.env.IMAGE_BASE_URL; // e.g. https://api.example.com/images
+  const api = process.env.API_BASE_URL ? `${process.env.API_BASE_URL.replace(/\/+$/, "")}/api/images` : undefined;
+  const base = (explicit || api || "/api/images").replace(/\/+$/, "");
+  return base;
+}
+
+function joinUrl(base: string, path: string) {
+  const clean = path.replace(/^\/+/, ""); // strip leading slash from stored paths
+  return `${base}/${encodeURIComponent(clean)}`.replace(/([^:]\/)\/+/g, "$1");
+}
 
 // Create a new fish with all related data (no Effect)
 async function createFishWithData(fishData: any): Promise<ApiResponse<any>> {
+  const session = await mongoose.startSession();
+  session.startTransaction();
   try {
     // Create the fish first - fishData contains the fish properties directly
     const fish = new Fish(fishData);
-    const savedFish = await fish.save();
+    const savedFish = await fish.save({ session });
 
-    // TODO: Implement creation of related fish data (colors, predators, fun facts) when a new fish is registered.
-    // These should be stored as separate documents linked to the fish.
-    // Check the fishData object for colors, predators, funFacts, and images arrays and create corresponding records.
-    // YOU NEED TO IMPLEMENT THIS HERE
-    // Related data creation is not implemented - fish will be created without colors, predators, or fun facts
+    // --- Related data creation (colors, predators, fun facts, images) ---
+    // Expecting arrays on fishData: colors, predators, funFacts, images
+    const ops: Promise<any>[] = [];
+
+    if (Array.isArray(fishData.colors) && fishData.colors.length > 0) {
+      // allow strings or objects like { name: 'blue', hex: '#0000ff' }
+      const docs = fishData.colors.map((c: any) =>
+          typeof c === "string" ? { fish: savedFish._id, name: c } : { ...c, fish: savedFish._id }
+      );
+      ops.push(FishColor.insertMany(docs, { session }));
+    }
+
+    if (Array.isArray(fishData.predators) && fishData.predators.length > 0) {
+      // allow strings or objects like { name: 'Shark', notes: 'coastal regions' }
+      const docs = fishData.predators.map((p: any) =>
+          typeof p === "string" ? { fish: savedFish._id, name: p } : { ...p, fish: savedFish._id }
+      );
+      ops.push(Predator.insertMany(docs, { session }));
+    }
+
+    if (Array.isArray(fishData.funFacts) && fishData.funFacts.length > 0) {
+      // allow strings or objects like { text: 'Can jump 2m high' }
+      const docs = fishData.funFacts.map((f: any) =>
+          typeof f === "string" ? { fish: savedFish._id, text: f } : { ...f, fish: savedFish._id }
+      );
+      ops.push(FunFact.insertMany(docs, { session }));
+    }
+
+    if (Array.isArray(fishData.images) && fishData.images.length > 0) {
+      // allow strings or objects like { fileName: 'abc.jpg', caption: 'left side' }
+      const docs = fishData.images.map((img: any) =>
+          typeof img === "string"
+              ? { fish: savedFish._id, fileName: img }
+              : { ...img, fish: savedFish._id }
+      );
+      ops.push(FishImage.insertMany(docs, { session }));
+    }
+
+    if (ops.length) await Promise.all(ops);
+
+    await session.commitTransaction();
+    session.endSession();
 
     return createSuccessResponse(savedFish, "Fish and related data created successfully");
   } catch (error) {
+    await session.abortTransaction().catch(() => undefined);
+    session.endSession();
     return createErrorResponse(error, "Failed to create fish and related data");
   }
 }
@@ -25,7 +84,7 @@ async function checkAndCreateFish(fishData: any): Promise<ApiResponse<any>> {
   try {
     // Check if fish already exists by name
     const existingFish = await Fish.findOne({ name: fishData.name });
-    
+
     if (existingFish) {
       return createSuccessResponse(existingFish, "Fish already exists with this name");
     }
@@ -40,18 +99,40 @@ async function checkAndCreateFish(fishData: any): Promise<ApiResponse<any>> {
 // Process fish registration - main function for the API endpoint
 async function processFishRegistration(fishData: any): Promise<ApiResponse<any>> {
   try {
-    // TODO: Validate incoming fish data to ensure all required fields are present and have valid values.
-    // Consider what fields are essential for a fish record.
-    // YOU NEED TO IMPLEMENT THIS HERE
-    
-    // PLACEHOLDER: Basic check only - proper validation needed
-    if (!fishData || !fishData.name) {
-      return createErrorResponse({ message: "Fish name is required - YOU NEED TO IMPLEMENT FULL VALIDATION HERE" }, "Fish name is required");
+    // --- Validation ---
+    // Required
+    if (!fishData || !isString(fishData.name)) {
+      return createErrorResponse(
+          { message: "Fish name is required and must be a non-empty string" },
+          "Fish name is required"
+      );
+    }
+
+    // Optional known fields: adjust as your schema needs
+    if (fishData.colors && !(isStringArray(fishData.colors) || isObjArray(fishData.colors))) {
+      return createErrorResponse({ message: "colors must be an array of strings or objects" }, "Validation error");
+    }
+    if (fishData.predators && !(isStringArray(fishData.predators) || isObjArray(fishData.predators))) {
+      return createErrorResponse({ message: "predators must be an array of strings or objects" }, "Validation error");
+    }
+    if (fishData.funFacts && !(isStringArray(fishData.funFacts) || isObjArray(fishData.funFacts))) {
+      return createErrorResponse({ message: "funFacts must be an array of strings or objects" }, "Validation error");
+    }
+    if (fishData.images && !(isStringArray(fishData.images) || isObjArray(fishData.images))) {
+      return createErrorResponse({ message: "images must be an array of strings or objects" }, "Validation error");
+    }
+
+    // Optional numeric sanity checks (only if provided)
+    if (fishData.averageLengthCm != null && (typeof fishData.averageLengthCm !== "number" || fishData.averageLengthCm < 0)) {
+      return createErrorResponse({ message: "averageLengthCm must be a positive number" }, "Validation error");
+    }
+    if (fishData.averageWeightG != null && (typeof fishData.averageWeightG !== "number" || fishData.averageWeightG < 0)) {
+      return createErrorResponse({ message: "averageWeightG must be a positive number" }, "Validation error");
     }
 
     // Check if fish exists and create if it doesn't
     const result = await checkAndCreateFish(fishData);
-    
+
     if (result.success) {
       return createSuccessResponse(result.data, "Fish processed successfully");
     } else {
@@ -70,26 +151,30 @@ async function getFishByDevice(deviceId: string): Promise<ApiResponse<any>> {
       path: 'fish.fish',
       model: 'Fish'
     });
-    
+
     if (!device) {
       return createErrorResponse({ message: 'Device not found' }, 'Device not found');
     }
-    
+
     if (!device.fish || device.fish.length === 0) {
       return createErrorResponse({ message: 'No fish found for this device' }, 'No fish found for this device');
     }
 
-    // TODO: Construct proper image URLs for each fish entry. Images are stored locally and should be accessible via the API image endpoint.
-    // Each fish entry has an imageUrl field that needs to be converted to a full API endpoint URL.
-    // YOU NEED TO IMPLEMENT THIS HERE
+    const base = getImagesBase();
+
+    // Construct proper image URLs
     const fishWithImages = device.fish.map((fishEntry: any) => {
-      const fishData = fishEntry.toObject();
+      // some ORMs return Mongoose Docs; convert safely
+      const entry = typeof fishEntry.toObject === "function" ? fishEntry.toObject() : fishEntry;
+      const file = entry.imageUrl || entry.fileName || entry.image?.fileName || ""; // be flexible
+      const fullUrl = file ? joinUrl(base, file) : null;
+
       return {
-        ...fishData,
-        imageUrl: "YOU NEED TO IMPLEMENT THIS HERE" // Placeholder - implement proper URL construction
+        ...entry,
+        imageUrl: fullUrl
       };
     });
-    
+
     return createSuccessResponse(fishWithImages, 'Fish found for device');
   } catch (error) {
     return createErrorResponse(error, 'Something went wrong during the fetching of the fish related to the device: ' + deviceId);
@@ -101,7 +186,7 @@ async function checkFishByName(fishName: string): Promise<ApiResponse<any>> {
   try {
     // Check if fish already exists by name
     const existingFish = await Fish.findOne({ name: fishName });
-    
+
     if (existingFish) {
       return createSuccessResponse({
         ...existingFish.toObject(),
@@ -134,13 +219,29 @@ async function addExistingFishToDevice(deviceId: string, fishName: string, image
       return createErrorResponse({ message: 'Fish not found with this name' }, 'Fish not found');
     }
 
-    // TODO: Implement rate limiting to prevent the same fish from being added multiple times within a short time period.
-    // Consider what time window makes sense and how to track recent additions.
-    // You should check if this fish was recently added to this device and skip if it was added too recently.
+    // --- Rate limiting to prevent rapid duplicate adds ---
+    const windowMs = Number(process.env.DEVICE_FISH_ADD_WINDOW_MS || 5 * 60 * 1000); // default 5min
     const now = new Date();
-    
-    // PLACEHOLDER: Rate limiting not implemented - always adds fish
-    // YOU NEED TO IMPLEMENT THIS HERE
+
+    // device.fish contains entries with { fish: ObjectId, imageUrl, timestamp, fishId? }
+    const recent = (device.fish || []).find((entry: any) => {
+      const fishId = (entry.fishId ?? entry.fish);
+      const same = fishId && fishId.toString() === fish._id.toString();
+      const ts = entry.timestamp ? new Date(entry.timestamp).getTime() : 0;
+      return same && now.getTime() - ts < windowMs;
+    });
+
+    if (recent) {
+      return createSuccessResponse({
+        deviceId: device.deviceIdentifier,
+        fishId: fish._id,
+        fishName: fish.name,
+        imageUrl,
+        timestamp: new Date(recent.timestamp),
+        skipped: true,
+        reason: `Rate-limited: same fish added within last ${Math.round(windowMs / 1000)}s`
+      }, 'Skipped adding fish due to rate limit');
+    }
 
     // Add fish to device
     device.fish.push({
