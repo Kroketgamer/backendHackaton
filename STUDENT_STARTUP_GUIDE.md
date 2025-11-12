@@ -76,7 +76,7 @@ docker run -d \
   -e MONGO_INITDB_DATABASE=fishDB \
   mongo:latest
 
-# Verify it's running
+# Verify it's runningd
 docker ps
 ```
 
