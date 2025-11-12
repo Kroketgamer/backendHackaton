@@ -88,43 +88,59 @@ fishRoute.post("/add-existing/:deviceId/:fishName", async (c) => {
 
 // Image proxy endpoint - serves images from local filesystem
 fishRoute.get("/image/*", async (c) => {
-  // TODO: Handle URL encoding and decoding for image paths.
-  // Image paths may contain special characters that need to be properly encoded when used in URLs.
-  // YOU NEED TO IMPLEMENT THIS HERE
-  
-  const imagePath = c.req.path.replace('/api/fish/image/', '');
-  
-  if (!imagePath) {
+  // Raw path like: /api/fish/image/<encoded path>
+  const rawPath = c.req.path;
+
+  // Get the portion after "/image/"
+  const idx = rawPath.indexOf("/image/");
+  const encodedPart = idx >= 0 ? rawPath.slice(idx + "/image/".length) : "";
+
+  if (!encodedPart) {
     return c.json({ error: "Image path is required" }, 400);
   }
 
   try {
-    const storagePath = Bun.env.STORAGE_PATH || './uploads';
-    // PLACEHOLDER: Using path directly without proper encoding/decoding - may break with special characters
-    const filePath = `${storagePath}/fish-images/${imagePath}`; // YOU NEED TO IMPLEMENT PROPER ENCODING/DECODING
-    
-    // Check if file exists
-    const file = Bun.file(filePath);
-    const exists = await file.exists();
-    
-    if (!exists) {
-      return c.json({ error: "Image not found - YOU NEED TO IMPLEMENT PROPER PATH ENCODING/DECODING" }, 404);
+    // Decode once; handles %20, %23, %2F, etc.
+    // NOTE: If clients encode slashes as %2F, this will correctly restore subfolders (deviceId/filename).
+    let decodedRelPath = decodeURIComponent(encodedPart);
+
+    // Normalize path separators and strip any leading slashes to keep it relative
+    decodedRelPath = decodedRelPath.replace(/^[\\/]+/, "");
+
+    // Security: prevent path traversal (..)
+    // Build absolute path and ensure it stays within the base directory
+    const storageRoot = Bun.env.STORAGE_PATH || "./uploads";
+    const baseDir = `${storageRoot}/fish-images`;
+
+    // Use node's path utilities (available in Bun)
+    const { join, normalize } = await import("path");
+    const absPath = normalize(join(baseDir, decodedRelPath));
+
+    // Ensure the normalized path is still within baseDir
+    const normalizedBase = normalize(baseDir + "/");
+    if (!absPath.startsWith(normalizedBase)) {
+      return c.json({ error: "Invalid image path" }, 400);
     }
 
     // Read the file
-    const imageBuffer = await file.arrayBuffer();
-    const contentType = file.type || 'image/jpeg';
+    const file = Bun.file(absPath);
+    const exists = await file.exists();
+    if (!exists) {
+      return c.json({ error: "Image not found" }, 404);
+    }
 
-    // Return the image with proper headers
+    const imageBuffer = await file.arrayBuffer();
+    const contentType = file.type || "application/octet-stream";
+
     return new Response(imageBuffer, {
       headers: {
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=3600', // Cache for 1 hour
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=3600",
       },
     });
   } catch (error) {
-    console.error('Error serving image:', error);
-    return c.json({ error: "Failed to serve image - YOU NEED TO IMPLEMENT PROPER PATH HANDLING" }, 500);
+    console.error("Error serving image:", error);
+    return c.json({ error: "Failed to serve image" }, 500);
   }
 });
 
