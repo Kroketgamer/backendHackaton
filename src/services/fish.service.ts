@@ -21,63 +21,65 @@ function joinUrl(base: string, path: string) {
 
 // Create a new fish with all related data (no Effect)
 async function createFishWithData(fishData: any): Promise<ApiResponse<any>> {
-  const session = await mongoose.startSession();
-  session.startTransaction();
   try {
-    // Create the fish first - fishData contains the fish properties directly
-    const fish = new Fish(fishData);
-    const savedFish = await fish.save({ session });
+    if (!fishData || typeof fishData !== "object") {
+      return createErrorResponse({ message: "Invalid fish payload" }, "Failed to create fish and related data");
+    }
 
-    // --- Related data creation (colors, predators, fun facts, images) ---
-    // Expecting arrays on fishData: colors, predators, funFacts, images
+    // Split core fields vs related arrays so we don't stuff arrays into the Fish schema
+    const {
+      colors = [],
+      predators = [],
+      funFacts = [],
+      images = [],
+      ...fishCore
+    } = fishData;
+
+    // 1) Create the base Fish document
+    const fish = new Fish(fishCore);
+    const savedFish = await fish.save();
+
+    // 2) Prepare related docs (skip empties)
+    const fishId = savedFish._id;
     const ops: Promise<any>[] = [];
 
-    if (Array.isArray(fishData.colors) && fishData.colors.length > 0) {
-      // allow strings or objects like { name: 'blue', hex: '#0000ff' }
-      const docs = fishData.colors.map((c: any) =>
-          typeof c === "string" ? { fish: savedFish._id, name: c } : { ...c, fish: savedFish._id }
-      );
-      ops.push(FishColor.insertMany(docs, { session }));
+    if (Array.isArray(colors) && colors.length) {
+      const docs = colors
+          .filter((c: any) => c && c.colorName)
+          .map((c: any) => ({ fish: fishId, colorName: c.colorName }));
+      if (docs.length) ops.push(FishColor.insertMany(docs));
     }
 
-    if (Array.isArray(fishData.predators) && fishData.predators.length > 0) {
-      // allow strings or objects like { name: 'Shark', notes: 'coastal regions' }
-      const docs = fishData.predators.map((p: any) =>
-          typeof p === "string" ? { fish: savedFish._id, name: p } : { ...p, fish: savedFish._id }
-      );
-      ops.push(Predator.insertMany(docs, { session }));
+    if (Array.isArray(predators) && predators.length) {
+      const docs = predators
+          .filter((p: any) => p && p.predatorName)
+          .map((p: any) => ({ fish: fishId, predatorName: p.predatorName }));
+      if (docs.length) ops.push(Predator.insertMany(docs));
     }
 
-    if (Array.isArray(fishData.funFacts) && fishData.funFacts.length > 0) {
-      // allow strings or objects like { text: 'Can jump 2m high' }
-      const docs = fishData.funFacts.map((f: any) =>
-          typeof f === "string" ? { fish: savedFish._id, text: f } : { ...f, fish: savedFish._id }
-      );
-      ops.push(FunFact.insertMany(docs, { session }));
+    if (Array.isArray(funFacts) && funFacts.length) {
+      const docs = funFacts
+          .filter((f: any) => f && f.funFactDescription)
+          .map((f: any) => ({ fish: fishId, funFactDescription: f.funFactDescription }));
+      if (docs.length) ops.push(FunFact.insertMany(docs));
     }
 
-    if (Array.isArray(fishData.images) && fishData.images.length > 0) {
-      // allow strings or objects like { fileName: 'abc.jpg', caption: 'left side' }
-      const docs = fishData.images.map((img: any) =>
-          typeof img === "string"
-              ? { fish: savedFish._id, fileName: img }
-              : { ...img, fish: savedFish._id }
-      );
-      ops.push(FishImage.insertMany(docs, { session }));
+    if (Array.isArray(images) && images.length) {
+      const docs = images
+          .filter((i: any) => i && (i.path || i.imageUrl))
+          .map((i: any) => ({ fish: fishId, path: i.path || i.imageUrl }));
+      if (docs.length) ops.push(FishImage.insertMany(docs));
     }
 
+    // 3) Run inserts in parallel (no session/txn)
     if (ops.length) await Promise.all(ops);
 
-    await session.commitTransaction();
-    session.endSession();
-
-    return createSuccessResponse(savedFish, "Fish and related data created successfully");
+    return createSuccessResponse(savedFish, "Fish and related data created successfully (no transaction)");
   } catch (error) {
-    await session.abortTransaction().catch(() => undefined);
-    session.endSession();
     return createErrorResponse(error, "Failed to create fish and related data");
   }
 }
+
 
 // Check if fish exists by name and create if it doesn't exist
 async function checkAndCreateFish(fishData: any): Promise<ApiResponse<any>> {

@@ -1,5 +1,4 @@
-// utils/mongooseResponseFormatter.ts
-import { Error as MongooseError } from 'mongoose';
+import { Error as MongooseError } from "mongoose";
 
 export interface ApiResponse<T = any> {
   success: boolean;
@@ -12,145 +11,103 @@ export interface ApiResponse<T = any> {
   }>;
 }
 
-function isValidationError(err: any): err is MongooseError.ValidationError {
-  return err && (err.name === 'ValidationError' || err instanceof (MongooseError as any).ValidationError);
-}
-
-function isCastError(err: any): err is MongooseError.CastError {
-  return err && (err.name === 'CastError' || err instanceof (MongooseError as any).CastError);
-}
-
-function extractDuplicateKeyErrors(err: any) {
-  // MongoServerError / BulkWriteError for duplicate key
-  // Most common signature: err.code === 11000 and err.keyValue is available
-  const out: Array<{ field: string; message: string; code?: string }> = [];
-
-  // Single write duplicate key
-  if (err && (err.code === 11000 || err.code === 11001)) {
-    if (err.keyValue && typeof err.keyValue === 'object') {
-      for (const [k, v] of Object.entries(err.keyValue)) {
-        out.push({
-          field: k,
-          message: `Duplicate value "${v as string}" for unique field "${k}"`,
-          code: 'DuplicateKey',
-        });
-      }
-      return out;
-    }
-
-    // Fallback: parse from message
-    const msg: string = String(err.message || '');
-    // Try to pull field between index: and dup key
-    const matchField = msg.match(/index:\s*([^\s]+)\s/);
-    const fieldFromIndex = matchField?.[1]?.split('_')[0]; // e.g., "deviceIdentifier_1" → "deviceIdentifier"
-    out.push({
-      field: fieldFromIndex || 'general',
-      message: 'Duplicate key error',
-      code: 'DuplicateKey',
-    });
-    return out;
-  }
-
-  // Bulk write duplicate keys
-  if (Array.isArray(err?.writeErrors)) {
-    err.writeErrors.forEach((we: any) => {
-      if (we?.code === 11000 || we?.code === 11001) {
-        if (we?.err?.keyValue && typeof we.err.keyValue === 'object') {
-          for (const [k, v] of Object.entries(we.err.keyValue)) {
-            out.push({
-              field: k,
-              message: `Duplicate value "${v as string}" for unique field "${k}"`,
-              code: 'BulkWriteDuplicateKey',
-            });
-          }
-        } else {
-          out.push({
-            field: 'general',
-            message: 'Duplicate key in bulk write',
-            code: 'BulkWriteDuplicateKey',
-          });
-        }
-      }
-    });
-  }
-
-  return out;
-}
-
+/**
+ * Formats known Mongoose errors and leaves everything else human-readable.
+ */
 export function formatMongooseError(error: any): Array<{ field: string; message: string; code?: string }> {
-  if (!error) {
-    return [{
-      field: 'general',
-      message: 'Unknown error',
-      code: 'UnknownError',
-    }];
-  }
+  const errs: Array<{ field: string; message: string; code?: string }> = [];
 
-  // 1) ValidationError (schema validators, required, min/max, enum, etc.)
-  if (isValidationError(error)) {
-    const errs = error.errors || {};
-    const formatted: Array<{ field: string; message: string; code?: string }> = [];
-    for (const key of Object.keys(errs)) {
-      const e = errs[key];
-      formatted.push({
-        field: e?.path || key || 'general',
-        message: e?.message || 'Validation error',
-        code: 'ValidationError',
+  // 1️⃣ Mongoose ValidationError
+  if (error instanceof MongooseError.ValidationError) {
+    for (const [field, err] of Object.entries(error.errors)) {
+      errs.push({
+        field,
+        message: (err as any).message || "Validation failed",
+        code: (err as any).kind || "ValidationError",
       });
     }
-    if (formatted.length > 0) return formatted;
-
-    // Fallback if structure is unusual
-    return [{
-      field: 'general',
-      message: error.message || 'Validation error',
-      code: 'ValidationError',
-    }];
+    return errs;
   }
 
-  // 2) CastError (invalid ObjectId or type conversion)
-  if (isCastError(error)) {
-    return [{
-      field: (error as any).path || 'general',
-      message: `Invalid value for "${(error as any).path}": ${(error as any).value}`,
-      code: 'CastError',
-    }];
+  // 2️⃣ Mongoose CastError
+  if (error instanceof MongooseError.CastError) {
+    errs.push({
+      field: (error as any).path || "unknown",
+      message: `Invalid value for ${error.path}: ${error.value}`,
+      code: "CastError",
+    });
+    return errs;
   }
 
-  // 3) Duplicate key errors (single or bulk)
-  const dup = extractDuplicateKeyErrors(error);
-  if (dup.length > 0) return dup;
-
-  // 4) Other Mongo/Mongoose op errors: try to surface path & message if present
-  if (error?.path || error?.message) {
-    return [{
-      field: error.path || 'general',
-      message: error.message || 'Mongoose error',
-      code: error.code ? String(error.code) : 'MongooseError',
-    }];
+  // 3️⃣ Duplicate key error
+  if (error?.code === 11000 || error?.code === "11000") {
+    const fields = Object.keys(error.keyValue || {});
+    errs.push({
+      field: fields.join(", "),
+      message: `Duplicate value for field(s): ${fields.join(", ")}`,
+      code: "DuplicateKeyError",
+    });
+    return errs;
   }
 
-  // 5) Generic fallback
-  return [{
-    field: 'general',
-    message: error?.message || 'An unknown error occurred',
-    code: error?.code ? String(error.code) : 'UnknownError',
-  }];
+  // 4️⃣ OpenAI / network / generic application errors
+  if (error?.response?.status || error?.response?.data) {
+    errs.push({
+      field: "external",
+      message: `External API error: ${error.response.status} ${error.response.statusText || ""}`,
+      code: "ExternalAPIError",
+    });
+    // Add extra context in dev
+    if (process.env.NODE_ENV !== "production") {
+      const details = JSON.stringify(error.response.data).slice(0, 500);
+      errs.push({ field: "external.detail", message: details, code: "ExternalAPIError" });
+    }
+    return errs;
+  }
+
+  // 5️⃣ Plain Error objects or strings
+  const msg =
+      error?.message ||
+      (typeof error === "string" ? error : undefined) ||
+      "Unknown error";
+
+  errs.push({
+    field: "general",
+    message: msg,
+    code: error?.name || "GenericError",
+  });
+
+  // add full debug info in dev
+  if (process.env.NODE_ENV !== "production" && typeof error === "object") {
+    errs.push({
+      field: "debug",
+      message: JSON.stringify(error, Object.getOwnPropertyNames(error)).slice(0, 500),
+      code: "DebugInfo",
+    });
+  }
+
+  return errs;
 }
 
-export function createSuccessResponse<T>(data: T, message: string = 'Operation successful'): ApiResponse<T> {
-  return {
-    success: true,
-    message,
-    data
-  };
+/**
+ * Uniform success response
+ */
+export function createSuccessResponse<T>(
+    data: T,
+    message: string = "Operation successful"
+): ApiResponse<T> {
+  return { success: true, message, data };
 }
 
+/**
+ * Uniform error response with detailed debug info in development
+ */
 export function createErrorResponse(error: any, message?: string): ApiResponse {
   const errors = formatMongooseError(error);
+  const msg = message || errors[0]?.message || "Operation failed";
   return {
     success: false,
-    message: message || (errors.length === 1 ? errors[0].message : 'Operation failed'),
-    errors
+    message: msg,
+    errors,
   };
 }
